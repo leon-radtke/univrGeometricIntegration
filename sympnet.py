@@ -3,6 +3,7 @@ Edit the settings below, then run: python sympnet.py
 """
 
 from pathlib import Path
+from time import perf_counter
 import json
 import numpy as np
 import torch
@@ -12,11 +13,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy.integrate import solve_ivp
+from tqdm import tqdm
 
 ####### MODEL SETTINGS ########
 use_potential = False       # True: paper notebook; False: direct ReLU shears
-derived_init = True
-mup = True                  # Independent of derived_init for direct shears
+derived_init = False
+mup = False                 # Independent of derived_init for direct shears
 
 ####### WIDTHS, DEPTHS, GAMMAS #####
 d = 2                      # State is (q1, q2, p1, p2), with dimension 2*d.
@@ -78,6 +80,9 @@ assert np.isfinite(lower) and np.isfinite(upper) and lower < upper
 assert print_every > 0 and widths and depths and seeds and gammas
 assert all(isinstance(s, int) and s >= 0 for s in seeds)
 assert len(set(seeds)) == len(seeds), "Repeated seeds would duplicate runs."
+if not derived_init or use_potential:
+    gammas = gammas[:1]
+    print(f"Gamma sweep disabled: using gamma={gammas[0]:g}", flush=True)
 if run_rollouts or compare_mlp:
     assert plot_gamma in gammas and plot_depth in depths and plot_width in widths and plot_seed in seeds
     assert horizons and all(T > 0 and np.isclose(T / dt, round(T / dt)) for T in horizons)
@@ -109,20 +114,18 @@ if data_file.exists():
         if json.loads(saved["metadata"].item()) != data_settings:
             raise ValueError(f"{data_file} has different data settings. Choose another data_file to generate new data.")
         x0, x1 = saved["x"].copy(), saved["y"].copy()
-    print(f"Loaded data from {data_file}")
+    print(f"Data: loaded {num_samples} samples from {data_file}", flush=True)
 else:
     x0 = np.random.default_rng(data_seed).uniform(lower, upper, (num_samples, 2*d))
     x1 = np.empty_like(x0)
-    for i in range(num_samples):
+    for i in tqdm(range(num_samples), desc="Generate data", unit="sample", dynamic_ncols=True):
         sol = solve_ivp(tao_dynamics, [0, dt], x0[i], method="DOP853", rtol=rtol, atol=atol)
         if not sol.success or not np.isfinite(sol.y[:, -1]).all():
             raise RuntimeError(f"Integration failed for sample {i}: {sol.message}")
         x1[i] = sol.y[:, -1]
-        if (i + 1) % 500 == 0:
-            print(f"Generated {i + 1}/{num_samples} samples")
     data_file.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(data_file, x=x0, y=x1, metadata=json.dumps(data_settings))
-    print(f"Saved data to {data_file}")
+    print(f"Data: saved {num_samples} samples to {data_file}", flush=True)
 assert x0.shape == x1.shape == (num_samples, 2*d)
 assert x0.dtype == x1.dtype == np.float64 and np.isfinite(x0).all() and np.isfinite(x1).all()
 
@@ -132,7 +135,7 @@ train_indices, val_indices, test_indices = np.split(indices, [train_size, train_
 x_train, y_train = [torch.tensor(a[train_indices], dtype=dtype, device=device) for a in (x0, x1)]
 x_val, y_val = [torch.tensor(a[val_indices], dtype=dtype, device=device) for a in (x0, x1)]
 x_test, y_test = [torch.tensor(a[test_indices], dtype=dtype, device=device) for a in (x0, x1)]
-print(f"Device: {device}; train/validation/test: {len(x_train)}/{len(x_val)}/{len(x_test)}")
+print(f"Device: {device} | samples: train={len(x_train)}, validation={len(x_val)}, test={len(x_test)}", flush=True)
 
 fig, axes = plt.subplots(1, d, figsize=(10, 4))
 for i, ax in enumerate(axes):
@@ -235,6 +238,7 @@ def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
     assert np.isfinite(lr) and lr > 0 and isinstance(epochs, int) and epochs > 0
     assert isinstance(lbfgs_iters, int) and lbfgs_iters >= 0
     assert 0 < decay <= 1 and (clip is None or clip > 0)
+    started = perf_counter()
     model.to(device)
     if mup:
         if not isinstance(model, SymplecticNetwork) or model.use_potential:
@@ -260,7 +264,8 @@ def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=decay**(1 / epochs))
     val_history = []
-    for epoch in range(epochs):
+    progress = tqdm(range(epochs), desc="  Adam", unit="epoch", dynamic_ncols=True, leave=False)
+    for epoch in progress:
         model.train()
         optimizer.zero_grad()
         loss = F.mse_loss(model(x_train), y_train)
@@ -277,8 +282,8 @@ def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
         if not np.isfinite(val):
             raise RuntimeError("Training diverged: nonfinite validation loss.")
         val_history.append(val)
-        if (epoch + 1) % print_every == 0 or epoch == epochs - 1:
-            print(f"  Epoch {epoch+1}/{epochs}: validation MSE = {val:.6e}")
+        if epoch == 0 or (epoch + 1) % print_every == 0 or epoch == epochs - 1:
+            progress.set_postfix_str(f"val MSE={val:.3e}")
     if lbfgs_iters:
         model.train()
         optimizer_lbfgs = torch.optim.LBFGS(model.parameters(), lr=1.0, max_iter=lbfgs_iters,
@@ -289,22 +294,24 @@ def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
             if not torch.isfinite(loss):
                 raise RuntimeError("L-BFGS diverged: nonfinite loss.")
             loss.backward()
+            progress.update(1)
             return loss
-        optimizer_lbfgs.step(closure)
+        with tqdm(desc="  L-BFGS", unit="eval", dynamic_ncols=True, leave=False) as progress:
+            optimizer_lbfgs.step(closure)
     model.eval()
     with torch.no_grad():
         final_val = F.mse_loss(model(x_val), y_val).item()
     if not np.isfinite(final_val):
         raise RuntimeError("Nonfinite final validation loss.")
-    print(f"  Final Adam MSE: {val_history[-1]:.6e}; final MSE: {final_val:.6e}")
+    print(f"  Validation MSE: Adam={val_history[-1]:.3e} | final={final_val:.3e} | elapsed={perf_counter() - started:.1f}s", flush=True)
     return val_history, final_val
 
 ####### LR SWEEP ##########
 def sweep_learning_rates(gamma):
     results = {}
     fig, ax = plt.subplots(figsize=(8, 5))
-    for lr in learning_rates:
-        print(f"Reference width {reference_width}, gamma {gamma}, lr {lr:g}")
+    for i, lr in enumerate(learning_rates, 1):
+        print(f"\nLR sweep {i}/{len(learning_rates)} | gamma={gamma:g} | width={reference_width} | lr={lr:g}", flush=True)
         torch.manual_seed(reference_seed)
         model = SymplecticNetwork(reference_width, reference_depth, use_potential, derived_init, gamma)
         history, final_val = train_model(model, lr, reference_epochs, reference_lbfgs_iterations,
@@ -318,7 +325,7 @@ def sweep_learning_rates(gamma):
     fig.tight_layout()
     fig.savefig(output_dir / f"lr_sweep_gamma_{gamma}.png")
     plt.close(fig)
-    print(f"Selected LR: {best_lr:g}, using {metric}")
+    print(f"Selected LR: {best_lr:g} | validation MSE={results[best_lr][metric]:.3e}", flush=True)
     return best_lr, results
 
 
@@ -366,6 +373,7 @@ def generate_plots(ic, model, T, name):
 
 ##### EXPERIMENT ######
 models, test_mses, parameter_counts, lr_results = {}, {}, {}, {}
+total_runs = len(gammas) * len(depths) * len(widths) * len(seeds)
 for gamma in gammas:
     chosen_lr = learning_rate
     if run_lr_sweep:
@@ -374,7 +382,7 @@ for gamma in gammas:
         for width in widths:
             errors = []
             for seed in seeds:
-                print(f"gamma={gamma}, depth={depth}, width={width}, seed={seed}")
+                print(f"\nRun {len(models)+1}/{total_runs} | gamma={gamma:g} | depth={depth} | width={width} | seed={seed} | lr={chosen_lr:g}", flush=True)
                 torch.manual_seed(seed)
                 model = SymplecticNetwork(width, depth, use_potential, derived_init, gamma)
                 history, final_val = train_model(model, chosen_lr, training_epochs, lbfgs_iterations,
@@ -382,13 +390,13 @@ for gamma in gammas:
                 with torch.no_grad():
                     test_mse = F.mse_loss(model(x_test), y_test).item()
                 count = sum(p.numel() for p in model.parameters())
-                print(f"  Parameters: {count}; test MSE: {test_mse:.6e}")
+                print(f"  Test MSE: {test_mse:.3e} | parameters={count:,}", flush=True)
                 models[gamma, depth, width, seed] = model.cpu()
                 errors.append(test_mse)
             test_mses[gamma, depth, width] = errors
             parameter_counts[depth, width] = count
             std = np.std(errors, ddof=1) if len(errors) > 1 else 0.0
-            print(f"  Mean test MSE: {np.mean(errors):.6e}; std: {std:.6e}")
+            print(f"  Across {len(seeds)} seeds: test MSE mean={np.mean(errors):.3e} | std={std:.3e}", flush=True)
 
 
 ##### PAPER PLOT ##### 
@@ -413,12 +421,13 @@ if run_rollouts or compare_mlp:
     for T in horizons:
         generate_plots(ic, model, T, "symplectic")
 if compare_mlp:
+    print(f"\nMLP comparison | depth={mlp_depth} | width={mlp_width} | seed={mlp_seed} | lr={mlp_lr:g}", flush=True)
     torch.manual_seed(mlp_seed)
     model_mlp = MLP(mlp_width, mlp_depth)
     # The notebook MLP uses fixed LR, no clipping, and no L-BFGS.
     train_model(model_mlp, mlp_lr, mlp_epochs, 0, False, 1.0, None)
     with torch.no_grad():
-        print(f"MLP test MSE: {F.mse_loss(model_mlp(x_test), y_test).item():.6e}")
+        print(f"  Test MSE: {F.mse_loss(model_mlp(x_test), y_test).item():.3e}", flush=True)
     for T in horizons:
         generate_plots(ic, model_mlp, T, "mlp")
-print(f"Plots saved in {output_dir}")
+print(f"\nPlots saved: {output_dir}", flush=True)
