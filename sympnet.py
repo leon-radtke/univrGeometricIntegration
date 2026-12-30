@@ -17,32 +17,32 @@ from tqdm import tqdm
 
 ####### MODEL SETTINGS ########
 use_potential = False       # True: paper notebook; False: direct ReLU shears
-derived_init = False
-mup = False                 # Independent of derived_init for direct shears
+derived_init = True
+mup = True                 # Independent of derived_init for direct shears
 
 ####### WIDTHS, DEPTHS, GAMMAS #####
 d = 2                      # State is (q1, q2, p1, p2), with dimension 2*d.
 dtype = torch.float64
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-reference_width = 10
-widths = [10, 20, 40]
-depths = [2, 4]
+reference_width = 80
+widths = [80, 500, 1000]
+depths = [2, 4, 8]
 seeds = [0, 1, 2]
 gammas = [0.25, 0.5]
 
 ###### OPTIMIZATION #####
 learning_rate = 1e-2
-training_epochs = 1000
+training_epochs = 5000
 lbfgs_iterations = 500
 lr_decay = 1e-2
-clip_norm = 10.0
+clip_norm = 10
 print_every = 100
 
 ###### LR SWEEP #####
-run_lr_sweep = False        # If True, use its selected LR for the width sweep.
-learning_rates = [1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1]
-reference_depth = 2
-reference_epochs = 1000
+run_lr_sweep = True        # If True, use its selected LR for the width sweep.
+learning_rates = [1e-3, 3e-3, 5e-3, 1e-2, 3e-2, 5e-2, 1e-1, 3e-1]
+reference_depth = 4
+reference_epochs = 5000
 reference_lbfgs_iterations = 500
 reference_seed = 42
 
@@ -56,11 +56,14 @@ split_seed = 42
 lower, upper = -1.0, 1.0
 rtol, atol = 1e-12, 1e-12
 data_file = Path("data/tao.npz")
-output_dir = Path("output") / f"potential_{use_potential}_derived_{derived_init}_mup_{mup}"
+exp_no = "010"
+exp_descr = "gradient_step_derived_init_mup_8_layers_80_500_1000_lr_sweep_WITH_LBFGS"
+file_name = exp_no + "_" + exp_descr
+output_dir = Path("output") / file_name
 
 ####### COMPARISON WITH MLP ######
-run_rollouts = False        # Optional T=10 and T=100 plots.
-compare_mlp = False         # Also train the notebook's residual MLP.
+run_rollouts = True        # Optional T=10 and T=100 plots.
+compare_mlp = True         # Also train the notebook's residual MLP.
 horizons = [10, 100]
 plot_gamma, plot_depth = gammas[0], depths[0]
 plot_width, plot_seed = widths[-1], seeds[0]
@@ -156,7 +159,9 @@ def compute_std(width, gamma):
 class Potential(nn.Module):
     def __init__(self, width):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(d, width, dtype=dtype),
+        self.net = nn.Sequential(nn.Linear(d, 2*width, dtype=dtype),
+                                 nn.Tanh(),
+                                 nn.Linear(2*width, width, dtype=dtype),
                                  nn.Tanh(),
                                  nn.Linear(width, 1, bias=False, dtype=dtype))
 
@@ -372,7 +377,7 @@ def generate_plots(ic, model, T, name):
 
 
 ##### EXPERIMENT ######
-models, test_mses, parameter_counts, lr_results = {}, {}, {}, {}
+models, test_mses, train_losses, parameter_counts, lr_results = {}, {}, {}, {}, {}
 total_runs = len(gammas) * len(depths) * len(widths) * len(seeds)
 for gamma in gammas:
     chosen_lr = learning_rate
@@ -380,7 +385,7 @@ for gamma in gammas:
         chosen_lr, lr_results[gamma] = sweep_learning_rates(gamma)
     for depth in depths:
         for width in widths:
-            errors = []
+            errors, train_errors = [], []
             for seed in seeds:
                 print(f"\nRun {len(models)+1}/{total_runs} | gamma={gamma:g} | depth={depth} | width={width} | seed={seed} | lr={chosen_lr:g}", flush=True)
                 torch.manual_seed(seed)
@@ -388,30 +393,37 @@ for gamma in gammas:
                 history, final_val = train_model(model, chosen_lr, training_epochs, lbfgs_iterations,
                                                  mup, lr_decay, clip_norm)
                 with torch.no_grad():
+                    train_loss = F.mse_loss(model(x_train), y_train).item()
                     test_mse = F.mse_loss(model(x_test), y_test).item()
                 count = sum(p.numel() for p in model.parameters())
                 print(f"  Test MSE: {test_mse:.3e} | parameters={count:,}", flush=True)
                 models[gamma, depth, width, seed] = model.cpu()
                 errors.append(test_mse)
+                train_errors.append(train_loss)
             test_mses[gamma, depth, width] = errors
+            train_losses[gamma, depth, width] = train_errors
             parameter_counts[depth, width] = count
             std = np.std(errors, ddof=1) if len(errors) > 1 else 0.0
             print(f"  Across {len(seeds)} seeds: test MSE mean={np.mean(errors):.3e} | std={std:.3e}", flush=True)
 
 
 ##### PAPER PLOT ##### 
-fig, axes = plt.subplots(1, len(gammas), figsize=(6*len(gammas), 5), squeeze=False)
-for ax, gamma in zip(axes[0], gammas):
-    for depth in depths:
-        counts = [parameter_counts[depth, width] for width in widths]
-        means = [np.mean(test_mses[gamma, depth, width]) for width in widths]
-        stds = [np.std(test_mses[gamma, depth, width], ddof=1) if len(seeds) > 1 else 0.0 for width in widths]
-        ax.errorbar(counts, means, yerr=stds, marker="o", capsize=3, label=f"{depth} blocks")
-    ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel="Test MSE", title=f"gamma={gamma}")
-    ax.legend()
-    ax.grid(alpha=0.3)
+fig, axes = plt.subplots(2, len(gammas), figsize=(6*len(gammas), 10), squeeze=False)
+for row, (mses, ylabel) in zip(axes, [(test_mses, "Test MSE"), (train_losses, "Train MSE")]):
+    for ax, gamma in zip(row, gammas):
+        for depth in depths:
+            counts = [parameter_counts[depth, width] for width in widths]
+            means = [np.mean(mses[gamma, depth, width]) for width in widths]
+            stds = [np.std(mses[gamma, depth, width], ddof=1) if len(seeds) > 1 else 0.0 for width in widths]
+            ax.errorbar(counts, means, yerr=stds, marker="o", capsize=3, label=f"{depth} blocks")
+        if derived_init or mup:
+            ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel=ylabel, title=f"gamma={gamma}")
+        else:
+            ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel=ylabel, title=f"Standard Init")
+        ax.legend()
+        ax.grid(alpha=0.3)
 fig.tight_layout()
-fig.savefig(output_dir / "test_mse_vs_parameters.png")
+fig.savefig(output_dir / "test_and_train_mse_vs_parameters.png")
 plt.close(fig)
 
 ##### TRAJECTORY PLOT ######
