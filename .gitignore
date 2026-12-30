@@ -5,3 +5,7 @@ __pycache__/
 .venv-cu124/
 
 *.png
+data/
+output/
+
+.vscode/settings.json
