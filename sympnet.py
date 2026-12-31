@@ -16,19 +16,19 @@ from scipy.integrate import solve_ivp
 from tqdm import tqdm
 
 ####### MODEL SETTINGS ########
-use_potential = True       # True: paper notebook; False: direct ReLU shears
-derived_init = False
-mup = False                 # Independent of derived_init for direct shears
+use_potential = False       # True: paper notebook; False: direct ReLU shears
+derived_init = True
+mup = True                 # Independent of derived_init for direct shears
 
 ####### WIDTHS, DEPTHS, GAMMAS #####
 d = 2                      # State is (q1, q2, p1, p2), with dimension 2*d.
 dtype = torch.float64
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-reference_width = 20
+reference_width = 80
 # widths = [80, 500, 1000]
-widths = [10,20,40]
+widths = [80, 500, 1000]
 depths = [2, 4]
-seeds = [0]
+seeds = [0, 1, 2]
 gammas = [0.25, 0.5]
 
 ###### OPTIMIZATION #####
@@ -40,19 +40,19 @@ clip_norm = 10
 print_every = 100
 
 ###### CONVERGENCE COMPARISON ######
-run_convergence_comparison = False  # Compare standard and derived initialization instead of the usual experiment.
-convergence_eval_every = 1         # Record epoch 0, every N Adam epochs, and the final epoch.
+run_convergence_comparison = True  # Compare standard and derived initialization instead of the usual experiment.
+convergence_eval_every = 10        # Record epoch 0, every N Adam epochs, and the final epoch.
 
 ###### LR SWEEP #####
 run_lr_sweep = False        # If True, use its selected LR for the width sweep.
 learning_rates = [1e-3, 3e-3, 5e-3, 1e-2, 3e-2, 5e-2, 1e-1, 3e-1]
 reference_depth = 2
-reference_epochs = 500
-reference_lbfgs_iterations = 0
+reference_epochs = 5000
+reference_lbfgs_iterations = 500
 reference_seed = 42
 
 ###### DATA #######
-system = "tao"             # "tao" or "henon_heiles"
+system = "henon_heiles"             # "tao" or "henon_heiles"
 if system not in ("tao", "henon_heiles"):
     raise ValueError("system must be 'tao' or 'henon_heiles'.")
 dt = {"tao": 0.5, "henon_heiles": 1.0}[system]
@@ -64,8 +64,8 @@ split_seed = 42
 lower, upper = -1.0, 1.0
 rtol, atol = 1e-12, 1e-12
 data_file = Path("data") / f"{system}.npz"
-exp_no = "012"
-exp_descr = "convergence_spped_no_lbfgs_1000_epochs"
+exp_no = "014"
+exp_descr = "convergence_speed_comparison"
 file_name = exp_no + "_" + exp_descr
 output_dir = Path("output") / (file_name if system == "tao" else f"{file_name}_{system}")
 
@@ -459,12 +459,19 @@ def run_convergence_experiment():
                         ax.plot(runs[0]["history"]["epochs"], mean, color=color,
                                 linestyle="--" if is_derived else "-")
                         if lbfgs_iterations:
-                            ax.plot(training_epochs, np.mean([run["final_mse"][metric] for run in runs]),
+                            final_mean = np.mean([run["final_mse"][metric] for run in runs])
+                            final_x = training_epochs + lbfgs_iterations
+                            # This segment links endpoints; intermediate L-BFGS losses are not recorded.
+                            ax.plot([training_epochs, final_x], [mean[-1], final_mean], color=color,
+                                    linestyle="--" if is_derived else "-")
+                            ax.plot(final_x, final_mean,
                                     marker="+" if is_derived else "x", color=color, linestyle="none",
                                     markersize=8, markeredgewidth=2)
             for ax, label in zip(axes, ("Train MSE", "Test MSE")):
                 ax.set(yscale="log", ylabel=label)
                 ax.grid(alpha=0.3)
+                if lbfgs_iterations:
+                    ax.axvline(training_epochs, color="0.5", linestyle=":", alpha=0.7)
             handles = [Line2D([0], [0], color=c, label=f"Width {w}") for w, c in zip(widths, colors)]
             handles += [Line2D([0], [0], color="black", linestyle="-", label="Standard init"),
                         Line2D([0], [0], color="black", linestyle="--", label="Derived init")]
@@ -472,9 +479,18 @@ def run_convergence_experiment():
                 handles.extend([Line2D([0], [0], color="black", marker="x", linestyle="none",
                                        label="Standard after L-BFGS"),
                                 Line2D([0], [0], color="black", marker="+", linestyle="none",
-                                       label="Derived after L-BFGS")])
+                                       label="Derived after L-BFGS"),
+                                Line2D([0], [0], color="0.5", linestyle=":",
+                                       label="L-BFGS starts; endpoints linked")])
             axes[0].legend(handles=handles, fontsize="small", ncol=2)
-            axes[-1].set_xlabel("Adam epochs")
+            if lbfgs_iterations:
+                final_x = training_epochs + lbfgs_iterations
+                axes[-1].set_xlim(0, final_x * 1.02)
+                ticks = [tick for tick in axes[-1].get_xticks() if 0 <= tick <= final_x]
+                axes[-1].set_xticks(sorted(set(ticks + [training_epochs, final_x])))
+                axes[-1].set_xlabel("Adam epochs, then L-BFGS iteration limit (endpoint only)")
+            else:
+                axes[-1].set_xlabel("Adam epochs")
             fig.suptitle(f"Convergence: {depth} blocks, gamma={gamma:g} (mean of {len(seeds)} seed(s))")
             fig.tight_layout()
             fig.savefig(output_dir / f"convergence_gamma_{gamma}_depth_{depth}.png")

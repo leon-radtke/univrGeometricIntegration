@@ -24,10 +24,13 @@ recorded; epoch 0 and the last Adam epoch are always included. Each depth and
 gamma gets a separate plot, and `convergence_results.json` contains the
 per-seed histories and settings.
 
-Set `lbfgs_iterations=0` for Adam alone. Otherwise, crosses at the final Adam
-epoch show the MSE after L-BFGS (× for standard, + for derived); they are
-separate results, not extra Adam
-epochs. If `run_lr_sweep=True`, the sweep uses the `derived_init` setting and
+Set `lbfgs_iterations=0` for Adam alone. Otherwise, each Adam curve is linked
+to its post-L-BFGS MSE (× for standard, + for derived) at the Adam epoch count
+plus the L-BFGS iteration limit. For example, 5000 Adam epochs and a limit of
+500 L-BFGS iterations put the marker at 5500. The connecting line shows only
+the two endpoints, not intermediate L-BFGS losses. The endpoint position uses
+the configured limit, which may exceed the number of iterations actually run.
+If `run_lr_sweep=True`, the sweep uses the `derived_init` setting and
 its chosen learning rate is shared by both initializations for that gamma.
 The standard-initialization runs also use the configured gamma for MuP scaling
 when `mup=True`. Evaluation on the test set during training is intended for
