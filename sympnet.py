@@ -18,32 +18,37 @@ from tqdm import tqdm
 ####### MODEL SETTINGS ########
 use_potential = False       # True: paper notebook; False: direct ReLU shears
 derived_init = True
-mup = True                 # Independent of derived_init for direct shears
+mup = False                 # Independent of derived_init for direct shears
 
 ####### WIDTHS, DEPTHS, GAMMAS #####
 d = 2                      # State is (q1, q2, p1, p2), with dimension 2*d.
 dtype = torch.float64
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-reference_width = 80
+reference_width = 20
+# widths = [80, 500, 1000]
 widths = [80, 500, 1000]
-depths = [2, 4, 8]
-seeds = [0, 1, 2]
+depths = [2]
+seeds = [0]
 gammas = [0.25, 0.5]
 
 ###### OPTIMIZATION #####
 learning_rate = 1e-2
-training_epochs = 5000
-lbfgs_iterations = 500
+training_epochs = 200
+lbfgs_iterations = 100
 lr_decay = 1e-2
 clip_norm = 10
 print_every = 100
 
+###### CONVERGENCE COMPARISON ######
+run_convergence_comparison = True  # Compare standard and derived initialization instead of the usual experiment.
+convergence_eval_every = 1         # Record epoch 0, every N Adam epochs, and the final epoch.
+
 ###### LR SWEEP #####
-run_lr_sweep = True        # If True, use its selected LR for the width sweep.
+run_lr_sweep = False        # If True, use its selected LR for the width sweep.
 learning_rates = [1e-3, 3e-3, 5e-3, 1e-2, 3e-2, 5e-2, 1e-1, 3e-1]
-reference_depth = 4
-reference_epochs = 5000
-reference_lbfgs_iterations = 500
+reference_depth = 2
+reference_epochs = 500
+reference_lbfgs_iterations = 0
 reference_seed = 42
 
 ###### DATA #######
@@ -56,14 +61,14 @@ split_seed = 42
 lower, upper = -1.0, 1.0
 rtol, atol = 1e-12, 1e-12
 data_file = Path("data/tao.npz")
-exp_no = "010"
-exp_descr = "gradient_step_derived_init_mup_8_layers_80_500_1000_lr_sweep_WITH_LBFGS"
+exp_no = "012"
+exp_descr = "convergence_spped_no_lbfgs_1000_epochs"
 file_name = exp_no + "_" + exp_descr
 output_dir = Path("output") / file_name
 
 ####### COMPARISON WITH MLP ######
-run_rollouts = True        # Optional T=10 and T=100 plots.
-compare_mlp = True         # Also train the notebook's residual MLP.
+run_rollouts = False        # Optional T=10 and T=100 plots.
+compare_mlp = False         # Also train the notebook's residual MLP.
 horizons = [10, 100]
 plot_gamma, plot_depth = gammas[0], depths[0]
 plot_width, plot_seed = widths[-1], seeds[0]
@@ -75,7 +80,10 @@ mlp_epochs, mlp_lr, mlp_seed = 1000, 1e-2, 42
 if use_potential and (derived_init or mup):
     raise ValueError("For the paper setup, set derived_init=False and mup=False.")
 assert d == 2, "The Tao dynamics below have two positions and two momenta."
-assert all(type(flag) is bool for flag in (use_potential, derived_init, mup, run_lr_sweep, run_rollouts, compare_mlp))
+assert all(type(flag) is bool for flag in (use_potential, derived_init, mup, run_lr_sweep, run_rollouts, compare_mlp, run_convergence_comparison))
+assert isinstance(convergence_eval_every, int) and convergence_eval_every > 0
+if run_convergence_comparison and use_potential:
+    raise ValueError("The convergence comparison requires direct shears (use_potential=False).")
 assert all(isinstance(n, int) and n > 0 for n in (num_samples, train_size, validation_size, reference_width))
 assert 0 < train_size and 0 < validation_size and train_size + validation_size < num_samples
 assert all(np.isfinite(v) and v > 0 for v in (dt, rtol, atol))
@@ -83,10 +91,10 @@ assert np.isfinite(lower) and np.isfinite(upper) and lower < upper
 assert print_every > 0 and widths and depths and seeds and gammas
 assert all(isinstance(s, int) and s >= 0 for s in seeds)
 assert len(set(seeds)) == len(seeds), "Repeated seeds would duplicate runs."
-if not derived_init or use_potential:
+if (not derived_init or use_potential) and not run_convergence_comparison:
     gammas = gammas[:1]
     print(f"Gamma sweep disabled: using gamma={gammas[0]:g}", flush=True)
-if run_rollouts or compare_mlp:
+if (run_rollouts or compare_mlp) and not run_convergence_comparison:
     assert plot_gamma in gammas and plot_depth in depths and plot_width in widths and plot_seed in seeds
     assert horizons and all(T > 0 and np.isclose(T / dt, round(T / dt)) for T in horizons)
 output_dir.mkdir(parents=True, exist_ok=True)
@@ -239,7 +247,7 @@ class MLP(nn.Module):
 
 
 ########## TRAINING ###########
-def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
+def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip, epoch_callback=None):
     assert np.isfinite(lr) and lr > 0 and isinstance(epochs, int) and epochs > 0
     assert isinstance(lbfgs_iters, int) and lbfgs_iters >= 0
     assert 0 < decay <= 1 and (clip is None or clip > 0)
@@ -269,6 +277,8 @@ def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=decay**(1 / epochs))
     val_history = []
+    if epoch_callback is not None:
+        epoch_callback(0, model)
     progress = tqdm(range(epochs), desc="  Adam", unit="epoch", dynamic_ncols=True, leave=False)
     for epoch in progress:
         model.train()
@@ -287,6 +297,8 @@ def train_model(model, lr, epochs, lbfgs_iters, mup, decay, clip):
         if not np.isfinite(val):
             raise RuntimeError("Training diverged: nonfinite validation loss.")
         val_history.append(val)
+        if epoch_callback is not None:
+            epoch_callback(epoch + 1, model)
         if epoch == 0 or (epoch + 1) % print_every == 0 or epoch == epochs - 1:
             progress.set_postfix_str(f"val MSE={val:.3e}")
     if lbfgs_iters:
@@ -323,7 +335,7 @@ def sweep_learning_rates(gamma):
                                          mup, lr_decay, clip_norm)
         results[lr] = {"val_history": history, "adam_mse": history[-1], "final_mse": final_val}
         ax.plot(range(1, len(history)+1), history, label=f"lr={lr:g}")
-    metric = "final_mse" if lbfgs_iterations else "adam_mse"
+    metric = "final_mse" if reference_lbfgs_iterations else "adam_mse"
     best_lr = min(results, key=lambda lr: results[lr][metric])
     ax.set(yscale="log", xlabel="Adam epoch", ylabel="Validation MSE", title=f"LR sweep, gamma={gamma}")
     ax.legend()
@@ -376,70 +388,157 @@ def generate_plots(ic, model, T, name):
     plt.close(fig)
 
 
-##### EXPERIMENT ######
-models, test_mses, train_losses, parameter_counts, lr_results = {}, {}, {}, {}, {}
-total_runs = len(gammas) * len(depths) * len(widths) * len(seeds)
-for gamma in gammas:
-    chosen_lr = learning_rate
-    if run_lr_sweep:
-        chosen_lr, lr_results[gamma] = sweep_learning_rates(gamma)
-    for depth in depths:
-        for width in widths:
-            errors, train_errors = [], []
-            for seed in seeds:
-                print(f"\nRun {len(models)+1}/{total_runs} | gamma={gamma:g} | depth={depth} | width={width} | seed={seed} | lr={chosen_lr:g}", flush=True)
-                torch.manual_seed(seed)
-                model = SymplecticNetwork(width, depth, use_potential, derived_init, gamma)
-                history, final_val = train_model(model, chosen_lr, training_epochs, lbfgs_iterations,
-                                                 mup, lr_decay, clip_norm)
-                with torch.no_grad():
-                    train_loss = F.mse_loss(model(x_train), y_train).item()
-                    test_mse = F.mse_loss(model(x_test), y_test).item()
-                count = sum(p.numel() for p in model.parameters())
-                print(f"  Test MSE: {test_mse:.3e} | parameters={count:,}", flush=True)
-                models[gamma, depth, width, seed] = model.cpu()
-                errors.append(test_mse)
-                train_errors.append(train_loss)
-            test_mses[gamma, depth, width] = errors
-            train_losses[gamma, depth, width] = train_errors
-            parameter_counts[depth, width] = count
-            std = np.std(errors, ddof=1) if len(errors) > 1 else 0.0
-            print(f"  Across {len(seeds)} seeds: test MSE mean={np.mean(errors):.3e} | std={std:.3e}", flush=True)
+def run_convergence_experiment():
+    """Compare both initializations using the same settings and seeds."""
+    from matplotlib.lines import Line2D
 
-
-##### PAPER PLOT ##### 
-fig, axes = plt.subplots(2, len(gammas), figsize=(6*len(gammas), 10), squeeze=False)
-for row, (mses, ylabel) in zip(axes, [(test_mses, "Test MSE"), (train_losses, "Train MSE")]):
-    for ax, gamma in zip(row, gammas):
+    results = []
+    total = len(gammas) * len(depths) * len(widths) * len(seeds) * 2
+    for gamma in gammas:
+        chosen_lr = learning_rate
+        if run_lr_sweep:
+            print(f"LR sweep uses derived_init={derived_init}; its selected LR is shared by both initializations.", flush=True)
+            chosen_lr, _ = sweep_learning_rates(gamma)
         for depth in depths:
-            counts = [parameter_counts[depth, width] for width in widths]
-            means = [np.mean(mses[gamma, depth, width]) for width in widths]
-            stds = [np.std(mses[gamma, depth, width], ddof=1) if len(seeds) > 1 else 0.0 for width in widths]
-            ax.errorbar(counts, means, yerr=stds, marker="o", capsize=3, label=f"{depth} blocks")
-        if derived_init or mup:
-            ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel=ylabel, title=f"gamma={gamma}")
-        else:
-            ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel=ylabel, title=f"Standard Init")
-        ax.legend()
-        ax.grid(alpha=0.3)
-fig.tight_layout()
-fig.savefig(output_dir / "test_and_train_mse_vs_parameters.png")
-plt.close(fig)
+            fig, axes = plt.subplots(2, 1, figsize=(9, 9), sharex=True)
+            colors = plt.get_cmap("viridis")(np.linspace(0.1, 0.9, len(widths)))
+            for width, color in zip(widths, colors):
+                for is_derived in (False, True):
+                    runs = []
+                    for seed in seeds:
+                        print(f"\nConvergence {len(results)+1}/{total} | gamma={gamma:g} | depth={depth} | width={width} | seed={seed} | derived_init={is_derived} | lr={chosen_lr:g}", flush=True)
+                        torch.manual_seed(seed)
+                        model = SymplecticNetwork(width, depth, use_potential, is_derived, gamma)
+                        history = {"epochs": [], "train_mse": [], "test_mse": []}
 
-##### TRAJECTORY PLOT ######
-if run_rollouts or compare_mlp:
-    ic = x_test[0]
-    model = models[plot_gamma, plot_depth, plot_width, plot_seed]
-    for T in horizons:
-        generate_plots(ic, model, T, "symplectic")
-if compare_mlp:
-    print(f"\nMLP comparison | depth={mlp_depth} | width={mlp_width} | seed={mlp_seed} | lr={mlp_lr:g}", flush=True)
-    torch.manual_seed(mlp_seed)
-    model_mlp = MLP(mlp_width, mlp_depth)
-    # The notebook MLP uses fixed LR, no clipping, and no L-BFGS.
-    train_model(model_mlp, mlp_lr, mlp_epochs, 0, False, 1.0, None)
-    with torch.no_grad():
-        print(f"  Test MSE: {F.mse_loss(model_mlp(x_test), y_test).item():.3e}", flush=True)
-    for T in horizons:
-        generate_plots(ic, model_mlp, T, "mlp")
-print(f"\nPlots saved: {output_dir}", flush=True)
+                        def record(epoch, current_model):
+                            if epoch % convergence_eval_every != 0 and epoch != training_epochs:
+                                return
+                            current_model.eval()
+                            with torch.no_grad():
+                                train_mse = F.mse_loss(current_model(x_train), y_train).item()
+                                test_mse = F.mse_loss(current_model(x_test), y_test).item()
+                            if not np.isfinite(train_mse) or not np.isfinite(test_mse):
+                                raise RuntimeError("Nonfinite convergence MSE.")
+                            history["epochs"].append(epoch)
+                            history["train_mse"].append(train_mse)
+                            history["test_mse"].append(test_mse)
+
+                        train_model(model, chosen_lr, training_epochs, lbfgs_iterations,
+                                    mup, lr_decay, clip_norm, epoch_callback=record)
+                        with torch.no_grad():
+                            final = {"train_mse": F.mse_loss(model(x_train), y_train).item(),
+                                     "test_mse": F.mse_loss(model(x_test), y_test).item()}
+                        run = dict(gamma=gamma, depth=depth, width=width, seed=seed,
+                                   derived_init=is_derived, learning_rate=chosen_lr,
+                                   history=history, final_mse=final)
+                        results.append(run)
+                        runs.append(run)
+                    for ax, metric in zip(axes, ("train_mse", "test_mse")):
+                        mean = np.mean([run["history"][metric] for run in runs], axis=0)
+                        ax.plot(runs[0]["history"]["epochs"], mean, color=color,
+                                linestyle="--" if is_derived else "-")
+                        if lbfgs_iterations:
+                            ax.plot(training_epochs, np.mean([run["final_mse"][metric] for run in runs]),
+                                    marker="+" if is_derived else "x", color=color, linestyle="none",
+                                    markersize=8, markeredgewidth=2)
+            for ax, label in zip(axes, ("Train MSE", "Test MSE")):
+                ax.set(yscale="log", ylabel=label)
+                ax.grid(alpha=0.3)
+            handles = [Line2D([0], [0], color=c, label=f"Width {w}") for w, c in zip(widths, colors)]
+            handles += [Line2D([0], [0], color="black", linestyle="-", label="Standard init"),
+                        Line2D([0], [0], color="black", linestyle="--", label="Derived init")]
+            if lbfgs_iterations:
+                handles.extend([Line2D([0], [0], color="black", marker="x", linestyle="none",
+                                       label="Standard after L-BFGS"),
+                                Line2D([0], [0], color="black", marker="+", linestyle="none",
+                                       label="Derived after L-BFGS")])
+            axes[0].legend(handles=handles, fontsize="small", ncol=2)
+            axes[-1].set_xlabel("Adam epochs")
+            fig.suptitle(f"Convergence: {depth} blocks, gamma={gamma:g} (mean of {len(seeds)} seed(s))")
+            fig.tight_layout()
+            fig.savefig(output_dir / f"convergence_gamma_{gamma}_depth_{depth}.png")
+            plt.close(fig)
+    settings = dict(widths=widths, depths=depths, gammas=gammas, seeds=seeds,
+                    training_epochs=training_epochs, lbfgs_iterations=lbfgs_iterations,
+                    learning_rate=learning_rate, run_lr_sweep=run_lr_sweep,
+                    sweep_derived_init=derived_init if run_lr_sweep else None,
+                    mup=mup, lr_decay=lr_decay, clip_norm=clip_norm,
+                    convergence_eval_every=convergence_eval_every,
+                    data_settings=data_settings, train_size=train_size,
+                    validation_size=validation_size, split_seed=split_seed)
+    with (output_dir / "convergence_results.json").open("w") as f:
+        json.dump({"settings": settings, "runs": results}, f, indent=2)
+
+
+##### EXPERIMENT ######
+if run_convergence_comparison:
+    run_convergence_experiment()
+    print(f"\nPlots and convergence data saved: {output_dir}", flush=True)
+else:
+    models, test_mses, train_losses, parameter_counts, lr_results = {}, {}, {}, {}, {}
+    total_runs = len(gammas) * len(depths) * len(widths) * len(seeds)
+    for gamma in gammas:
+        chosen_lr = learning_rate
+        if run_lr_sweep:
+            chosen_lr, lr_results[gamma] = sweep_learning_rates(gamma)
+        for depth in depths:
+            for width in widths:
+                errors, train_errors = [], []
+                for seed in seeds:
+                    print(f"\nRun {len(models)+1}/{total_runs} | gamma={gamma:g} | depth={depth} | width={width} | seed={seed} | lr={chosen_lr:g}", flush=True)
+                    torch.manual_seed(seed)
+                    model = SymplecticNetwork(width, depth, use_potential, derived_init, gamma)
+                    history, final_val = train_model(model, chosen_lr, training_epochs, lbfgs_iterations,
+                                                     mup, lr_decay, clip_norm)
+                    with torch.no_grad():
+                        train_loss = F.mse_loss(model(x_train), y_train).item()
+                        test_mse = F.mse_loss(model(x_test), y_test).item()
+                    count = sum(p.numel() for p in model.parameters())
+                    print(f"  Test MSE: {test_mse:.3e} | parameters={count:,}", flush=True)
+                    models[gamma, depth, width, seed] = model.cpu()
+                    errors.append(test_mse)
+                    train_errors.append(train_loss)
+                test_mses[gamma, depth, width] = errors
+                train_losses[gamma, depth, width] = train_errors
+                parameter_counts[depth, width] = count
+                std = np.std(errors, ddof=1) if len(errors) > 1 else 0.0
+                print(f"  Across {len(seeds)} seeds: test MSE mean={np.mean(errors):.3e} | std={std:.3e}", flush=True)
+
+
+    ##### PAPER PLOT #####
+    fig, axes = plt.subplots(2, len(gammas), figsize=(6*len(gammas), 10), squeeze=False)
+    for row, (mses, ylabel) in zip(axes, [(test_mses, "Test MSE"), (train_losses, "Train MSE")]):
+        for ax, gamma in zip(row, gammas):
+            for depth in depths:
+                counts = [parameter_counts[depth, width] for width in widths]
+                means = [np.mean(mses[gamma, depth, width]) for width in widths]
+                stds = [np.std(mses[gamma, depth, width], ddof=1) if len(seeds) > 1 else 0.0 for width in widths]
+                ax.errorbar(counts, means, yerr=stds, marker="o", capsize=3, label=f"{depth} blocks")
+            if derived_init or mup:
+                ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel=ylabel, title=f"gamma={gamma}")
+            else:
+                ax.set(xscale="log", yscale="log", xlabel="Trainable parameters", ylabel=ylabel, title=f"Standard Init")
+            ax.legend()
+            ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(output_dir / "test_and_train_mse_vs_parameters.png")
+    plt.close(fig)
+
+    ##### TRAJECTORY PLOT ######
+    if run_rollouts or compare_mlp:
+        ic = x_test[0]
+        model = models[plot_gamma, plot_depth, plot_width, plot_seed]
+        for T in horizons:
+            generate_plots(ic, model, T, "symplectic")
+    if compare_mlp:
+        print(f"\nMLP comparison | depth={mlp_depth} | width={mlp_width} | seed={mlp_seed} | lr={mlp_lr:g}", flush=True)
+        torch.manual_seed(mlp_seed)
+        model_mlp = MLP(mlp_width, mlp_depth)
+        # The notebook MLP uses fixed LR, no clipping, and no L-BFGS.
+        train_model(model_mlp, mlp_lr, mlp_epochs, 0, False, 1.0, None)
+        with torch.no_grad():
+            print(f"  Test MSE: {F.mse_loss(model_mlp(x_test), y_test).item():.3e}", flush=True)
+        for T in horizons:
+            generate_plots(ic, model_mlp, T, "mlp")
+    print(f"\nPlots saved: {output_dir}", flush=True)

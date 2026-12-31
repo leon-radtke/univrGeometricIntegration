@@ -12,6 +12,26 @@ The notebooks are kept as references.
 - `compare_mlp=True`: also train and plot the residual MLP from `SympNet.ipynb`.
 - Only the first gamma is used when `derived_init=False` or `use_potential=True`.
 
+For a convergence comparison, set `run_convergence_comparison=True` and
+`use_potential=False`. The script runs standard and derived initialization for
+each width, depth, gamma and seed, using the existing optimization settings.
+It plots mean train and test MSE across seeds against Adam epochs, with one
+color per width, solid lines for standard initialization and dashed lines for
+derived initialization. `convergence_eval_every` controls how often MSE is
+recorded; epoch 0 and the last Adam epoch are always included. Each depth and
+gamma gets a separate plot, and `convergence_results.json` contains the
+per-seed histories and settings.
+
+Set `lbfgs_iterations=0` for Adam alone. Otherwise, crosses at the final Adam
+epoch show the MSE after L-BFGS (× for standard, + for derived); they are
+separate results, not extra Adam
+epochs. If `run_lr_sweep=True`, the sweep uses the `derived_init` setting and
+its chosen learning rate is shared by both initializations for that gamma.
+The standard-initialization runs also use the configured gamma for MuP scaling
+when `mup=True`. Evaluation on the test set during training is intended for
+comparison; avoid choosing hyperparameters from it if an untouched test set is
+needed.
+
 Data are loaded from `data/tao.npz`, or generated and saved once if missing.
 Changing generation settings requires choosing another `data_file`; a mismatched
 cache raises an error. Every figure is saved under `output/`; tqdm shows training
