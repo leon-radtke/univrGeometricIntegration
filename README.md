@@ -11,6 +11,8 @@ The notebooks are kept as references.
 - `run_rollouts=True`: optional T=10 and T=100 trajectory/energy plots.
 - `compare_mlp=True`: also train and plot the residual MLP from `SympNet.ipynb`.
 - Only the first gamma is used when `derived_init=False` or `use_potential=True`.
+- `system="tao"` or `system="henon_heiles"`: choose the Hamiltonian system.
+  The corresponding default time step is 0.5 or 1.0, respectively.
 
 For a convergence comparison, set `run_convergence_comparison=True` and
 `use_potential=False`. The script runs standard and derived initialization for
@@ -32,7 +34,13 @@ when `mup=True`. Evaluation on the test set during training is intended for
 comparison; avoid choosing hyperparameters from it if an untouched test set is
 needed.
 
-Data are loaded from `data/tao.npz`, or generated and saved once if missing.
+Data are loaded from `data/tao.npz` or `data/henon_heiles.npz`, depending on
+the selected system, or generated and saved once if missing. Hénon–Heiles
+figures use an output directory with `_henon_heiles` appended to the experiment
+name, so they do not overwrite Tao figures. The same uniform initial-state
+sampling settings apply to both systems. Hénon–Heiles trajectories can escape
+to infinity, so long rollouts may fail for some initial states; adjust the
+sampling region or rollout horizon when studying bounded trajectories.
 Changing generation settings requires choosing another `data_file`; a mismatched
 cache raises an error. Every figure is saved under `output/`; tqdm shows training
 progress, with MSE and elapsed time summarized per run. MuP uses the notebook's

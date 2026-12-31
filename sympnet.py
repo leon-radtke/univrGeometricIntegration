@@ -16,8 +16,8 @@ from scipy.integrate import solve_ivp
 from tqdm import tqdm
 
 ####### MODEL SETTINGS ########
-use_potential = False       # True: paper notebook; False: direct ReLU shears
-derived_init = True
+use_potential = True       # True: paper notebook; False: direct ReLU shears
+derived_init = False
 mup = False                 # Independent of derived_init for direct shears
 
 ####### WIDTHS, DEPTHS, GAMMAS #####
@@ -26,21 +26,21 @@ dtype = torch.float64
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 reference_width = 20
 # widths = [80, 500, 1000]
-widths = [80, 500, 1000]
-depths = [2]
+widths = [10,20,40]
+depths = [2, 4]
 seeds = [0]
 gammas = [0.25, 0.5]
 
 ###### OPTIMIZATION #####
 learning_rate = 1e-2
-training_epochs = 200
-lbfgs_iterations = 100
+training_epochs = 5000
+lbfgs_iterations = 500
 lr_decay = 1e-2
 clip_norm = 10
 print_every = 100
 
 ###### CONVERGENCE COMPARISON ######
-run_convergence_comparison = True  # Compare standard and derived initialization instead of the usual experiment.
+run_convergence_comparison = False  # Compare standard and derived initialization instead of the usual experiment.
 convergence_eval_every = 1         # Record epoch 0, every N Adam epochs, and the final epoch.
 
 ###### LR SWEEP #####
@@ -52,7 +52,10 @@ reference_lbfgs_iterations = 0
 reference_seed = 42
 
 ###### DATA #######
-dt = 0.5
+system = "tao"             # "tao" or "henon_heiles"
+if system not in ("tao", "henon_heiles"):
+    raise ValueError("system must be 'tao' or 'henon_heiles'.")
+dt = {"tao": 0.5, "henon_heiles": 1.0}[system]
 num_samples = 6000
 train_size = 1000
 validation_size = 1000
@@ -60,11 +63,11 @@ data_seed = 42
 split_seed = 42
 lower, upper = -1.0, 1.0
 rtol, atol = 1e-12, 1e-12
-data_file = Path("data/tao.npz")
+data_file = Path("data") / f"{system}.npz"
 exp_no = "012"
 exp_descr = "convergence_spped_no_lbfgs_1000_epochs"
 file_name = exp_no + "_" + exp_descr
-output_dir = Path("output") / file_name
+output_dir = Path("output") / (file_name if system == "tao" else f"{file_name}_{system}")
 
 ####### COMPARISON WITH MLP ######
 run_rollouts = False        # Optional T=10 and T=100 plots.
@@ -79,7 +82,7 @@ mlp_epochs, mlp_lr, mlp_seed = 1000, 1e-2, 42
 # These rules describe direct shears, not the paper's potential gradients.
 if use_potential and (derived_init or mup):
     raise ValueError("For the paper setup, set derived_init=False and mup=False.")
-assert d == 2, "The Tao dynamics below have two positions and two momenta."
+assert d == 2, "Both systems have two positions and two momenta."
 assert all(type(flag) is bool for flag in (use_potential, derived_init, mup, run_lr_sweep, run_rollouts, compare_mlp, run_convergence_comparison))
 assert isinstance(convergence_eval_every, int) and convergence_eval_every > 0
 if run_convergence_comparison and use_potential:
@@ -115,8 +118,25 @@ def tao_dynamics(t, y):
             -q2*(p2**2 + 1) - 0.5*q1*p1*p2]
 
 
+def henon_heiles_hamiltonian(q, p):
+    q1, q2 = q
+    p1, p2 = p
+    return 0.5 * (p1**2 + p2**2) + 0.5 * (q1**2 + q2**2) + q1**2 * q2 - q2**3 / 3
+
+
+def henon_heiles_dynamics(t, y):
+    q1, q2, p1, p2 = y
+    return [p1, p2, -q1 - 2*q1*q2, -q2 - q1**2 + q2**2]
+
+
+if system == "tao":
+    hamiltonian, dynamics, system_id = tao_hamiltonian, tao_dynamics, "tao-quartic-v1"
+else:
+    hamiltonian, dynamics, system_id = henon_heiles_hamiltonian, henon_heiles_dynamics, "henon-heiles-v1"
+
+
 ###### DATA LOADING #######
-data_settings = dict(system="tao-quartic-v1", state_dim=2*d,
+data_settings = dict(system=system_id, state_dim=2*d,
                      distribution="numpy-PCG64-uniform", samples=num_samples,
                      step_size=dt, data_seed=data_seed, lower=lower, upper=upper,
                      method="DOP853", rtol=rtol, atol=atol)
@@ -130,7 +150,7 @@ else:
     x0 = np.random.default_rng(data_seed).uniform(lower, upper, (num_samples, 2*d))
     x1 = np.empty_like(x0)
     for i in tqdm(range(num_samples), desc="Generate data", unit="sample", dynamic_ncols=True):
-        sol = solve_ivp(tao_dynamics, [0, dt], x0[i], method="DOP853", rtol=rtol, atol=atol)
+        sol = solve_ivp(dynamics, [0, dt], x0[i], method="DOP853", rtol=rtol, atol=atol)
         if not sol.success or not np.isfinite(sol.y[:, -1]).all():
             raise RuntimeError(f"Integration failed for sample {i}: {sol.message}")
         x1[i] = sol.y[:, -1]
@@ -352,7 +372,7 @@ def generate_plots(ic, model, T, name):
         raise ValueError("T must be a positive integer multiple of dt")
     times = np.arange(round(T / dt) + 1) * dt
     initial = ic.detach().cpu().numpy()
-    sol = solve_ivp(tao_dynamics, [0, T], initial, t_eval=times, method="DOP853", rtol=rtol, atol=atol)
+    sol = solve_ivp(dynamics, [0, T], initial, t_eval=times, method="DOP853", rtol=rtol, atol=atol)
     if not sol.success:
         raise RuntimeError(sol.message)
     reference = sol.y.T
@@ -375,8 +395,8 @@ def generate_plots(ic, model, T, name):
     for i in range(d):
         axes[1].plot(reference[:, i], reference[:, i+d], color=f"C{i}", label=f"(q{i+1},p{i+1}) reference")
         axes[1].plot(predicted[:, i], predicted[:, i+d], color=f"C{i}", linestyle="--", label="predicted")
-    axes[2].plot(times, tao_hamiltonian(reference[:, :d].T, reference[:, d:].T), label="Reference")
-    axes[2].plot(times, tao_hamiltonian(predicted[:, :d].T, predicted[:, d:].T), linestyle="--", label="Predicted")
+    axes[2].plot(times, hamiltonian(reference[:, :d].T, reference[:, d:].T), label="Reference")
+    axes[2].plot(times, hamiltonian(predicted[:, :d].T, predicted[:, d:].T), linestyle="--", label="Predicted")
     axes[0].set(xlabel="Time", ylabel="Coordinate")
     axes[1].set(xlabel="q", ylabel="p")
     axes[2].set(xlabel="Time", ylabel="Energy")
