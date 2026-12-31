@@ -33,9 +33,10 @@ gammas = [0.25, 0.5]
 
 ###### OPTIMIZATION #####
 learning_rate = 1e-2
-training_epochs = 5000
+training_epochs = 1000
 lbfgs_iterations = 500
-lr_decay = 1e-2
+# lr_decay = 1e-2
+lr_decay = 0.398
 clip_norm = 10
 print_every = 100
 
@@ -65,7 +66,7 @@ lower, upper = -1.0, 1.0
 rtol, atol = 1e-12, 1e-12
 data_file = Path("data") / f"{system}.npz"
 exp_no = "014"
-exp_descr = "convergence_speed_comparison"
+exp_descr = "convergence_speed_comparison_lr_decay_0_398_1000_epochs"
 file_name = exp_no + "_" + exp_descr
 output_dir = Path("output") / (file_name if system == "tao" else f"{file_name}_{system}")
 
